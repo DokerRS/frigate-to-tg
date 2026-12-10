@@ -19,6 +19,10 @@ log = logging.getLogger(__name__)
 VIDEO_CB_PREFIX = "v:"
 MAX_CALLBACK_LEN = 64
 
+# Сколько раз подряд watchdog должен пересоздать клиент без эффекта, прежде чем
+# завершить процесс (Docker перезапустит контейнер по restart: unless-stopped).
+WATCHDOG_FATAL_ROUNDS = 3
+
 
 class AlertBot:
     def __init__(self, cfg: AppConfig, frigate: FrigateClient, tg: TelegramBot, router: Router):
@@ -31,6 +35,7 @@ class AlertBot:
         self._video_locks: set[str] = set()
         self._update_offset: int | None = None
         self._stop = asyncio.Event()
+        self._fatal: str | None = None
 
     # ---------------- lifecycle ----------------
 
@@ -44,6 +49,7 @@ class AlertBot:
         tasks = [
             asyncio.create_task(self._poll_loop(), name="telegram-polling"),
             asyncio.create_task(self._events_loop(), name="frigate-polling"),
+            asyncio.create_task(self._watchdog_loop(), name="watchdog"),
         ]
         try:
             await self._stop.wait()
@@ -51,6 +57,38 @@ class AlertBot:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+        if self._fatal:
+            # Завершаем процесс с ошибкой, чтобы Docker перезапустил контейнер.
+            raise RuntimeError(self._fatal)
+
+    async def _watchdog_loop(
+        self, check_interval: float = 30.0, stale_after: float | None = None
+    ) -> None:
+        """Страховка от «зависания» соединения с прокси: если давно не было успешных
+        запросов к Telegram, пересоздаём HTTP-клиент, а если и это не помогает —
+        завершаем процесс, чтобы Docker поднял контейнер заново."""
+        if stale_after is None:
+            stale_after = max(120.0, self.cfg.telegram.poll_timeout * 4)
+        stale_rounds = 0
+        while not self._stop.is_set():
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=check_interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+            idle = time.monotonic() - self.tg.last_ok_monotonic
+            if idle <= stale_after:
+                stale_rounds = 0
+                continue
+            stale_rounds += 1
+            if stale_rounds >= WATCHDOG_FATAL_ROUNDS:
+                self._fatal = f"Telegram недоступен {idle:.0f}с (пересоздание клиента не помогло)"
+                log.error("%s — завершаюсь для перезапуска Docker", self._fatal)
+                self._stop.set()
+                return
+            log.warning("Нет успешных запросов к Telegram %.0fс — пересоздаю клиент", idle)
+            self.tg.last_ok_monotonic = time.monotonic()
+            await self.tg.recreate_client()
 
     async def refresh_groups(self) -> None:
         if not self.cfg.groups.from_frigate:
@@ -184,6 +222,12 @@ class AlertBot:
                 updates = await self.tg.get_updates(self._update_offset)
             except TelegramError as exc:
                 log.warning("getUpdates: %s (повтор через 5с)", exc)
+                await asyncio.sleep(5)
+                continue
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - polling loop must survive anything
+                log.exception("getUpdates: непредвиденная ошибка (повтор через 5с)")
                 await asyncio.sleep(5)
                 continue
             for update in updates:

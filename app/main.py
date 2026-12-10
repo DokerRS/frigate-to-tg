@@ -42,11 +42,16 @@ async def main() -> int:
 
     try:
         await bot.run()
+    except RuntimeError as exc:  # фатальная ошибка соединения — нужен перезапуск
+        log.error("Критическая ошибка: %s", exc)
+        exit_code = 1
+    else:
+        exit_code = 0
     finally:
         await frigate.close()
         await tg.close()
     log.info("Остановлен.")
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
