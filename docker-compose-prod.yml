@@ -3,7 +3,6 @@ services:
     image: docker.io/dokerrs/frigate-to-tg:latest
     container_name: frigate-to-tg
     restart: unless-stopped
-    pull_policy: missing
     env_file:
       - .env
     logging:
